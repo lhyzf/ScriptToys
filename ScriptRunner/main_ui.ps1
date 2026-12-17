@@ -300,7 +300,16 @@ namespace ScriptRunner
         $window = [System.Windows.Window]::new()
         $window.Title = '脚本执行器'
         $window.SizeToContent = [System.Windows.SizeToContent]::Manual
-        $window.ThemeMode = [System.Windows.ThemeMode]::System
+        $window.Width = 760
+        $window.Height = 560
+        $window.MinWidth = 360
+        $window.MinHeight = 240
+        $window.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterScreen
+        $window.ThemeMode = switch (($env:SCRIPTRUNNER_THEME ?? 'System')) {
+            'Light' { [System.Windows.ThemeMode]::Light }
+            'Dark'  { [System.Windows.ThemeMode]::Dark }
+            default { [System.Windows.ThemeMode]::System }
+        }
 
         $grid = [System.Windows.Controls.Grid]::new()
         $grid.Margin = [System.Windows.Thickness]::new(10)
