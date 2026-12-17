@@ -108,6 +108,116 @@ namespace ScriptRunner
 '@ -ErrorAction Stop
     }
 
+    function Save-UiRuntimeState {
+        $outputTabs = @()
+        if ($SyncHash.OutputTabs) {
+            foreach ($tab in @($SyncHash.OutputTabs.Items)) {
+                $headerChildren = @()
+                if ($tab.Header -is [System.Windows.Controls.Panel]) {
+                    $headerChildren = @($tab.Header.Children)
+                }
+                $contentChildren = @()
+                $resourceEntries = @()
+                $actionPanel = $null
+                $actionChildren = @()
+                if ($tab.Content -is [System.Windows.Controls.Panel]) {
+                    $contentChildren = @($tab.Content.Children)
+                    $actionPanel = $tab.Content.Resources['ScriptRunner.Output.Actions']
+                    if ($actionPanel -is [System.Windows.Controls.Panel]) {
+                        $actionChildren = @($actionPanel.Children)
+                    }
+                    $resourceEntries = @(
+                        foreach ($key in @($tab.Content.Resources.Keys)) {
+                            [pscustomobject]@{
+                                Key   = $key
+                                Value = $tab.Content.Resources[$key]
+                            }
+                        }
+                    )
+                }
+                $outputTabs += [pscustomobject]@{
+                    Tab              = $tab
+                    Header           = $tab.Header
+                    HeaderChildren   = $headerChildren
+                    Content          = $tab.Content
+                    ContentChildren  = $contentChildren
+                    ResourceEntries  = $resourceEntries
+                    ActionPanel      = $actionPanel
+                    ActionChildren   = $actionChildren
+                }
+            }
+        }
+
+        return [pscustomobject]@{
+            OperationsChildren = if ($SyncHash.OperationsPanel) { @($SyncHash.OperationsPanel.Children) } else { @() }
+            ScheduledUi       = @($SyncHash.ScheduledUi)
+            ManualUi          = @($SyncHash.ManualUi)
+            RetiredUi         = @($SyncHash.RetiredUi)
+            RetiredGroupBox   = $SyncHash.RetiredGroupBox
+            OneTimeGroups     = $SyncHash.OneTimeGroups
+            Config            = $SyncHash.Config
+            OutputTabs        = $outputTabs
+            SelectedOutputTab = if ($SyncHash.OutputTabs) { $SyncHash.OutputTabs.SelectedItem } else { $null }
+        }
+    }
+
+    function Restore-UiRuntimeState {
+        param([psobject]$State)
+
+        foreach ($snapshot in @($State.OutputTabs)) {
+            $snapshot.Tab.Header = $snapshot.Header
+            if ($snapshot.Header -is [System.Windows.Controls.Panel]) {
+                $snapshot.Header.Children.Clear()
+                foreach ($child in @($snapshot.HeaderChildren)) {
+                    [void]$snapshot.Header.Children.Add($child)
+                }
+            }
+
+            $currentContent = $snapshot.Tab.Content
+            if ($snapshot.Content -and $currentContent -is [System.Windows.Controls.Panel] -and
+                -not [object]::ReferenceEquals($currentContent, $snapshot.Content) -and
+                $currentContent.Children.Contains($snapshot.Content)) {
+                [void]$currentContent.Children.Remove($snapshot.Content)
+            }
+            $snapshot.Tab.Content = $snapshot.Content
+            if ($snapshot.Content -is [System.Windows.Controls.Panel]) {
+                $snapshot.Content.Children.Clear()
+                foreach ($child in @($snapshot.ContentChildren)) {
+                    [void]$snapshot.Content.Children.Add($child)
+                }
+                $snapshot.Content.Resources.Clear()
+                foreach ($entry in @($snapshot.ResourceEntries)) {
+                    $snapshot.Content.Resources[$entry.Key] = $entry.Value
+                }
+            }
+            if ($snapshot.ActionPanel -is [System.Windows.Controls.Panel]) {
+                $snapshot.ActionPanel.Children.Clear()
+                foreach ($child in @($snapshot.ActionChildren)) {
+                    [void]$snapshot.ActionPanel.Children.Add($child)
+                }
+            }
+        }
+
+        if ($SyncHash.OperationsPanel) {
+            $SyncHash.OperationsPanel.Children.Clear()
+            foreach ($child in @($State.OperationsChildren)) {
+                [void]$SyncHash.OperationsPanel.Children.Add($child)
+            }
+        }
+        $SyncHash.ScheduledUi.Clear()
+        $SyncHash.ManualUi.Clear()
+        $SyncHash.RetiredUi.Clear()
+        foreach ($entry in @($State.ScheduledUi)) { [void]$SyncHash.ScheduledUi.Add($entry) }
+        foreach ($entry in @($State.ManualUi)) { [void]$SyncHash.ManualUi.Add($entry) }
+        foreach ($entry in @($State.RetiredUi)) { [void]$SyncHash.RetiredUi.Add($entry) }
+        $SyncHash.RetiredGroupBox = $State.RetiredGroupBox
+        $SyncHash.OneTimeGroups = $State.OneTimeGroups
+        $SyncHash.Config = $State.Config
+        if ($SyncHash.OutputTabs) {
+            $SyncHash.OutputTabs.SelectedItem = $State.SelectedOutputTab
+        }
+    }
+
     function Import-UiFunctions {
         param([string]$Directory, [switch]$Refresh)
 
@@ -157,13 +267,7 @@ namespace ScriptRunner
 
         $previousDefinitions = $SyncHash.UiFunctionDefinitions
         if ($Refresh) {
-            $previousChildren = @($SyncHash.OperationsPanel.Children)
-            $previousScheduledUi = @($SyncHash.ScheduledUi)
-            $previousManualUi = @($SyncHash.ManualUi)
-            $previousRetiredUi = @($SyncHash.RetiredUi)
-            $previousRetiredGroupBox = $SyncHash.RetiredGroupBox
-            $previousOneTimeGroups = $SyncHash.OneTimeGroups
-            $previousConfig = $SyncHash.Config
+            $previousRuntimeState = Save-UiRuntimeState
         }
 
         $installedNames = [System.Collections.ArrayList]::new()
@@ -186,19 +290,7 @@ namespace ScriptRunner
                 }
             }
             if ($Refresh) {
-                $SyncHash.Config = $previousConfig
-                $SyncHash.OperationsPanel.Children.Clear()
-                foreach ($child in $previousChildren) {
-                    [void]$SyncHash.OperationsPanel.Children.Add($child)
-                }
-                $SyncHash.ScheduledUi.Clear()
-                $SyncHash.ManualUi.Clear()
-                $SyncHash.RetiredUi.Clear()
-                foreach ($entry in $previousScheduledUi) { [void]$SyncHash.ScheduledUi.Add($entry) }
-                foreach ($entry in $previousManualUi) { [void]$SyncHash.ManualUi.Add($entry) }
-                foreach ($entry in $previousRetiredUi) { [void]$SyncHash.RetiredUi.Add($entry) }
-                $SyncHash.RetiredGroupBox = $previousRetiredGroupBox
-                $SyncHash.OneTimeGroups = $previousOneTimeGroups
+                Restore-UiRuntimeState -State $previousRuntimeState
             }
             throw
         }
@@ -347,11 +439,13 @@ namespace ScriptRunner
             }
 
             $SyncHash.ConfigLastProcessedUtcTicks = $changeTicks
+            $previousRuntimeState = Save-UiRuntimeState
             try {
                 $newConfig = Read-ValidatedConfig -Path $configPath
                 $SyncHash.Config = $newConfig
                 Update-OperationsUi
             } catch {
+                Restore-UiRuntimeState -State $previousRuntimeState
                 Show-Message "热更新配置失败，仍保留上一次有效配置: $_" ([System.Windows.MessageBoxImage]::Error)
             }
         })
@@ -373,7 +467,7 @@ namespace ScriptRunner
             try {
                 Import-UiFunctions -Directory $uiFunctionsDirectory -Refresh
             } catch {
-                Show-Message "热更新 UI 方法失败，仍保留上一次有效方法和操作界面: $_" ([System.Windows.MessageBoxImage]::Error)
+                Show-Message "热更新 UI 方法未应用，已保留上一次有效界面，运行中的任务不受影响: $_" ([System.Windows.MessageBoxImage]::Warning)
             }
         })
         $uiFunctionsRefreshTimer.Start()

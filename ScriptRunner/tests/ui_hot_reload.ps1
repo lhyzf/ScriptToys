@@ -13,7 +13,7 @@ $tokens = $null
 $parseErrors = $null
 $mainAst = [System.Management.Automation.Language.Parser]::ParseFile($mainPath, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
-foreach ($name in 'Initialize-UiHelperTypes', 'Import-UiFunctions', 'New-MainWindow') {
+foreach ($name in 'Initialize-UiHelperTypes', 'Save-UiRuntimeState', 'Restore-UiRuntimeState', 'Import-UiFunctions', 'New-MainWindow') {
     $definition = $mainAst.Find({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -46,7 +46,17 @@ function Wait-TestCondition {
         if (& $Condition) { return }
         Start-Sleep -Milliseconds 50
     }
-    throw "Timed out: $Description"
+    $diagnostics = if ($SyncHash.UiFunctionsWatcher) {
+        " change=$($SyncHash.UiFunctionsWatcher.LastChangeUtcTicks) processed=$($SyncHash.UiFunctionsLastProcessedUtcTicks) messages=$($SyncHash.TestMessages -join '; ') helper=$([bool](Get-Command New-TestControl -ErrorAction SilentlyContinue))"
+    } else {
+        ''
+    }
+    $tabDiagnostics = if ($outputTab) {
+        " headerCount=$($outputTab.Header.Children.Count) tooltip=$($outputTab.Header.ToolTip) content=$($outputTab.Content.GetType().FullName)"
+    } else {
+        ''
+    }
+    throw "Timed out: $Description$diagnostics$tabDiagnostics"
 }
 
 $directory = Join-Path ([System.IO.Path]::GetTempPath()) ("ScriptRunnerTest-" + [guid]::NewGuid())
@@ -54,6 +64,10 @@ $directory = Join-Path ([System.IO.Path]::GetTempPath()) ("ScriptRunnerTest-" + 
 $uiDirectory = Join-Path $directory 'ui'
 [void][System.IO.Directory]::CreateDirectory($uiDirectory)
 $uiFunctionsPath = Join-Path $uiDirectory 'functions.ps1'
+$foundationPath = Join-Path $uiDirectory 'foundation.ps1'
+$componentsPath = Join-Path $uiDirectory 'components.ps1'
+$outputPath = Join-Path $uiDirectory 'output.ps1'
+$tasksPath = Join-Path $uiDirectory 'tasks.ps1'
 $scheduledTogglePath = Join-Path $uiDirectory 'scheduled_toggle.ps1'
 $customControlPath = Join-Path $uiDirectory 'test_control.ps1'
 $jobPath = Join-Path $directory 'job.ps1'
@@ -75,10 +89,18 @@ $SyncHash = @{
 }
 
 try {
-    $source = [System.IO.File]::ReadAllText((Join-Path $root 'ui\functions.ps1'))
+    $compatibilitySource = [System.IO.File]::ReadAllText((Join-Path $root 'ui\functions.ps1'))
+    $foundationSource = [System.IO.File]::ReadAllText((Join-Path $root 'ui\foundation.ps1'))
+    $componentsSource = [System.IO.File]::ReadAllText((Join-Path $root 'ui\components.ps1'))
+    $outputSource = [System.IO.File]::ReadAllText((Join-Path $root 'ui\output.ps1'))
+    $tasksSource = [System.IO.File]::ReadAllText((Join-Path $root 'ui\tasks.ps1'))
     $toggleSource = [System.IO.File]::ReadAllText((Join-Path $root 'ui\scheduled_toggle.ps1'))
-    $source = Replace-TestFunction $source 'Show-Message' 'function Show-Message { param($Message, $Icon) [void]$SyncHash.TestMessages.Add($Message) }'
-    [System.IO.File]::WriteAllText($uiFunctionsPath, $source)
+    $foundationSource = Replace-TestFunction $foundationSource 'Show-Message' 'function Show-Message { param($Message, $Icon) [void]$SyncHash.TestMessages.Add($Message) }'
+    [System.IO.File]::WriteAllText($uiFunctionsPath, $compatibilitySource)
+    [System.IO.File]::WriteAllText($foundationPath, $foundationSource)
+    [System.IO.File]::WriteAllText($componentsPath, $componentsSource)
+    [System.IO.File]::WriteAllText($outputPath, $outputSource)
+    [System.IO.File]::WriteAllText($tasksPath, $tasksSource)
     [System.IO.File]::WriteAllText($scheduledTogglePath, $toggleSource)
     [System.IO.File]::WriteAllText($jobPath, "while (`$true) { Write-Output 'tick'; Start-Sleep -Milliseconds 120 }")
     $config = @{
@@ -236,6 +258,9 @@ try {
     [void]$outputTab.Content.Resources['ScriptRunner.Output.Actions'].Children.Remove($legacyStatusText)
     $outputTab.Content.Resources.Remove('ScriptRunner.Output.StatusIndicator')
     $outputTab.Content.Resources.Remove('ScriptRunner.Output.StatusText')
+    $legacyDockPanel = $outputTab.Content
+    [void]$legacyDockPanel.Children.Remove($job.OutputTextBox)
+    $outputTab.Content = $job.OutputTextBox
 
     [System.IO.File]::WriteAllText($customControlPath, "function New-TestControl { 'loaded' }")
     Wait-TestCondition {
@@ -243,23 +268,55 @@ try {
         $SyncHash.UiFunctionsLastProcessedUtcTicks -ge $watcher.LastChangeUtcTicks -and
         $outputTab.Header.Children.Count -eq 3 -and
         $outputTab.Header.Children[1].Text -eq 'test' -and
-        $outputTab.Header.ToolTip -eq '运行中'
+        $outputTab.Header.ToolTip -eq '运行中' -or
+        $SyncHash.TestMessages.Count -gt 0
     } 'automatic discovery of a new control file'
+    if ($SyncHash.TestMessages.Count -gt 0) {
+        throw "Legacy tab reload warned: $($SyncHash.TestMessages[-1])"
+    }
     if ((New-TestControl) -ne 'loaded' -or $job.Process.HasExited -or
         $job.ProcessId -ne $pidBefore -or -not [object]::ReferenceEquals($job.OutputTab, $outputTab) -or
         -not [object]::ReferenceEquals($outputTab.Header.Children[1], $legacyHeaderLabel) -or
         -not [object]::ReferenceEquals($outputTab.Header.Children[2], $legacyCloseButton) -or
+        $outputTab.Content -isnot [System.Windows.Controls.DockPanel] -or
+        -not [object]::ReferenceEquals($outputTab.Content.Resources['ScriptRunner.Output.TextBox'], $job.OutputTextBox) -or
         $outputTab.Content.Resources['ScriptRunner.Output.StatusText'].Text -ne '状态: 运行中' -or
         $outputTab.Content.Resources['ScriptRunner.Output.StatusIndicator'].Fill.ToString() -ne '#FF2F80ED') {
-        throw 'Adding a custom control file did not hot-reload while preserving the active job'
+        throw 'Adding a custom control file did not migrate the legacy tab while preserving the active job'
     }
+
+    $safeHeader = $outputTab.Header
+    $outputTab.Header = [System.Windows.Controls.Border]::new()
+    $unsafeMessageCount = $SyncHash.TestMessages.Count
+    [System.IO.File]::WriteAllText(
+        $customControlPath,
+        "function New-TestControl { 'loaded' }`nfunction Unsafe-ReloadHelper { 'unsafe' }"
+    )
+    Wait-TestCondition {
+        $SyncHash.TestMessages.Count -gt $unsafeMessageCount -and
+        $SyncHash.UiFunctionsLastProcessedUtcTicks -ge $watcher.LastChangeUtcTicks
+    } 'unsafe tab reload warning'
+    if ($outputTab.Header -isnot [System.Windows.Controls.Border] -or
+        (Get-Command Unsafe-ReloadHelper -CommandType Function -ErrorAction SilentlyContinue) -or
+        $job.Process.HasExited -or
+        -not [object]::ReferenceEquals($job.OutputTab, $outputTab)) {
+        throw 'Unsafe tab hot reload did not warn and roll back without affecting the job'
+    }
+    $outputTab.Header = $safeHeader
+    $unsafeRestoreTicks = $watcher.LastChangeUtcTicks
+    [System.IO.File]::WriteAllText($customControlPath, "function New-TestControl { 'loaded' }")
+    Wait-TestCondition {
+        $watcher.LastChangeUtcTicks -gt $unsafeRestoreTicks -and
+        $SyncHash.UiFunctionsLastProcessedUtcTicks -ge $watcher.LastChangeUtcTicks
+    } 'restore after unsafe reload'
 
     $toggleUpdated = $toggleSource.Replace('#F0DDDD', '#F1DDDD')
     if ($toggleUpdated -ceq $toggleSource) { throw 'Scheduled toggle test replacement did not match' }
+    $toggleMessageCount = $SyncHash.TestMessages.Count
     [System.IO.File]::WriteAllText($scheduledTogglePath, $toggleUpdated)
     Wait-TestCondition {
         $SyncHash.ScheduledUi[0].ToggleButton.Background.ToString() -eq '#FFF1DDDD' -or
-        $SyncHash.TestMessages.Count -gt 0 -or
+        $SyncHash.TestMessages.Count -gt $toggleMessageCount -or
         ($watcher.LastChangeUtcTicks -gt 0 -and
             $SyncHash.UiFunctionsLastProcessedUtcTicks -ge $watcher.LastChangeUtcTicks)
     } 'automatic reload of dedicated control file'
@@ -274,9 +331,16 @@ try {
     [System.IO.File]::WriteAllText($scheduledTogglePath, $toggleSource)
     Wait-TestCondition { $SyncHash.ScheduledUi[0].ToggleButton.Background.ToString() -eq '#FFF0DDDD' } 'restore dedicated control file'
 
-    $updated = $source.Replace('$button.Height = 25', '$button.Height = 42').Replace('$TextBox.AppendText($Line + [Environment]::NewLine)', '$TextBox.AppendText("updated: " + $Line + [Environment]::NewLine)')
-    if ($updated -ceq $source) { throw 'Test replacements did not match' }
-    [System.IO.File]::WriteAllText($uiFunctionsPath, $updated)
+    $updatedComponents = $componentsSource.Replace('$button.Height = 25', '$button.Height = 42')
+    $updatedOutput = $outputSource.Replace(
+        '$TextBox.AppendText($Line + [Environment]::NewLine)',
+        '$TextBox.AppendText("updated: " + $Line + [Environment]::NewLine)'
+    )
+    if ($updatedComponents -ceq $componentsSource -or $updatedOutput -ceq $outputSource) {
+        throw 'Test replacements did not match'
+    }
+    [System.IO.File]::WriteAllText($componentsPath, $updatedComponents)
+    [System.IO.File]::WriteAllText($outputPath, $updatedOutput)
     Wait-TestCondition { $SyncHash.ScheduledUi[0].ToggleButton.Height -eq 42 -and $job.OutputTextBox.Text.Contains('updated: tick') } 'automatic reload and active job output'
     if ($job.Process.HasExited -or $job.ProcessId -ne $pidBefore -or
         -not [object]::ReferenceEquals($job.OutputTab, $outputTab) -or
@@ -290,37 +354,54 @@ try {
     }
 
     $previousControl = $SyncHash.ScheduledUi[0].ToggleButton
-    [System.IO.File]::WriteAllText($uiFunctionsPath, $updated + "`nfunction Invalid {")
-    Wait-TestCondition { $SyncHash.TestMessages.Count -ge 1 } 'syntax error notification'
+    $syntaxMessageCount = $SyncHash.TestMessages.Count
+    [System.IO.File]::WriteAllText($outputPath, $updatedOutput + "`nfunction Invalid {")
+    Wait-TestCondition { $SyncHash.TestMessages.Count -gt $syntaxMessageCount } 'syntax error notification'
     if (-not [object]::ReferenceEquals($previousControl, $SyncHash.ScheduledUi[0].ToggleButton) -or
         (New-StandardButton 'check').Height -ne 42 -or $job.Process.HasExited) {
         throw 'Syntax error did not preserve the previous UI and job'
     }
 
-    $broken = (Replace-TestFunction $updated 'New-StandardButton' "function New-StandardButton { throw 'refresh failure' }") + "`nfunction Test-NewHelper { 'new' }"
-    [System.IO.File]::WriteAllText($uiFunctionsPath, $broken)
-    Wait-TestCondition { $SyncHash.TestMessages.Count -ge 2 } 'refresh error notification'
+    $broken = (Replace-TestFunction $updatedComponents 'New-StandardButton' "function New-StandardButton { throw 'refresh failure' }") + "`nfunction Test-NewHelper { 'new' }"
+    $rollbackDockPanel = $outputTab.Content
+    [void]$rollbackDockPanel.Children.Remove($job.OutputTextBox)
+    $outputTab.Content = $job.OutputTextBox
+    $refreshMessageCount = $SyncHash.TestMessages.Count
+    [System.IO.File]::WriteAllText($outputPath, $updatedOutput)
+    [System.IO.File]::WriteAllText($componentsPath, $broken)
+    Wait-TestCondition { $SyncHash.TestMessages.Count -gt $refreshMessageCount } 'refresh error notification'
     if (-not [object]::ReferenceEquals($previousControl, $SyncHash.ScheduledUi[0].ToggleButton) -or
         (New-StandardButton 'check').Height -ne 42 -or $job.Process.HasExited -or
-        (Get-Command Test-NewHelper -CommandType Function -ErrorAction SilentlyContinue)) {
+        (Get-Command Test-NewHelper -CommandType Function -ErrorAction SilentlyContinue) -or
+        -not [object]::ReferenceEquals($outputTab.Content, $job.OutputTextBox)) {
         throw 'Refresh failure did not restore the previous UI, methods, and job'
     }
+    $outputTab.Content = $null
+    [void]$rollbackDockPanel.Children.Add($job.OutputTextBox)
+    $outputTab.Content = $rollbackDockPanel
 
-    $removed = Replace-TestFunction $updated 'Get-UseBuiltInOutput' ''
-    [System.IO.File]::WriteAllText($uiFunctionsPath, $removed)
-    Wait-TestCondition { $SyncHash.TestMessages.Count -ge 3 } 'removed function notification'
+    $removed = Replace-TestFunction $foundationSource 'Get-UseBuiltInOutput' ''
+    $removedMessageCount = $SyncHash.TestMessages.Count
+    [System.IO.File]::WriteAllText($componentsPath, $updatedComponents)
+    [System.IO.File]::WriteAllText($foundationPath, $removed)
+    Wait-TestCondition { $SyncHash.TestMessages.Count -gt $removedMessageCount } 'removed function notification'
     if (-not [object]::ReferenceEquals($previousControl, $SyncHash.ScheduledUi[0].ToggleButton) -or
         -not (Get-Command Get-UseBuiltInOutput -CommandType Function -ErrorAction SilentlyContinue)) {
         throw 'Removing a loaded function was not rejected'
     }
 
-    [System.IO.File]::Delete($uiFunctionsPath)
-    Wait-TestCondition { $SyncHash.TestMessages.Count -ge 4 } 'deleted file notification'
+    $deletedMessageCount = $SyncHash.TestMessages.Count
+    [System.IO.File]::WriteAllText($foundationPath, $foundationSource)
+    [System.IO.File]::Delete($tasksPath)
+    Wait-TestCondition { $SyncHash.TestMessages.Count -gt $deletedMessageCount } 'deleted file notification'
     if (-not [object]::ReferenceEquals($previousControl, $SyncHash.ScheduledUi[0].ToggleButton) -or $job.Process.HasExited) {
         throw 'Deleting the method file did not preserve the previous UI and job'
     }
 
-    [System.IO.File]::WriteAllText($uiFunctionsPath, $source)
+    [System.IO.File]::WriteAllText($foundationPath, $foundationSource)
+    [System.IO.File]::WriteAllText($componentsPath, $componentsSource)
+    [System.IO.File]::WriteAllText($outputPath, $outputSource)
+    [System.IO.File]::WriteAllText($tasksPath, $tasksSource)
     Wait-TestCondition { $SyncHash.ScheduledUi[0].ToggleButton.Height -eq 25 } 'recovery after failure'
     $SyncHash.ScheduledUi[0].ToggleButton.RaiseEvent(
         [System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)
