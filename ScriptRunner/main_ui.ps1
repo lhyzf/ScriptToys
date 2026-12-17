@@ -271,8 +271,9 @@ namespace ScriptRunner
         })
         $outputTabs.Add_SelectionChanged({
             $selectedTab = $SyncHash.OutputTabs.SelectedItem
-            if ($selectedTab -and $selectedTab.Content -is [System.Windows.Controls.TextBox]) {
-                $selectedTab.Content.ScrollToEnd()
+            $outputTextBox = if ($selectedTab) { Get-OutputTextBox -Tab $selectedTab } else { $null }
+            if ($outputTextBox) {
+                $outputTextBox.ScrollToEnd()
             }
         })
 

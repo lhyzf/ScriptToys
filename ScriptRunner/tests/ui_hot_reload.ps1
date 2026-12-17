@@ -84,7 +84,10 @@ try {
     $config = @{
         ui = @{ useBuiltInOutput = $true }
         longRunning = @(@{ id = 'test'; title = 'test'; displayName = 'start'; stopDisplayName = 'stop'; scriptPath = $jobPath })
-        oneTime = @(@{ id = 'manual'; title = 'manual'; displayName = 'manual'; scriptPath = $jobPath })
+        oneTime = @(
+            @{ id = 'manual'; title = 'manual'; displayName = 'manual'; scriptPath = $jobPath }
+            @{ id = 'manual2'; title = 'manual'; displayName = 'manual2'; scriptPath = $jobPath }
+        )
     } | ConvertTo-Json -Depth 5
     [System.IO.File]::WriteAllText($configPath, $config)
 
@@ -191,6 +194,15 @@ try {
     if ($SyncHash.PanelSplitter.Visibility -ne [System.Windows.Visibility]::Visible) {
         throw 'Panel splitter was not shown with the output panel'
     }
+    $scheduledActions = @($outputTab.Content.Resources['ScriptRunner.Output.ActionEntries'])
+    if ($scheduledActions.Count -ne 1 -or
+        $scheduledActions[0].Button.Content -ne 'stop' -or
+        -not [object]::ReferenceEquals(
+            $outputTab.Content.Resources['ScriptRunner.Output.TextBox'],
+            $job.OutputTextBox
+        )) {
+        throw 'Scheduled output tab did not expose the matching quick action'
+    }
     $SyncHash.OperationsExpander.IsExpanded = $false
     if ($SyncHash.PanelSplitter.Visibility -ne [System.Windows.Visibility]::Collapsed) {
         throw 'Panel splitter should be hidden when the operations panel is collapsed'
@@ -283,10 +295,44 @@ try {
     )
     if ($SyncHash.JobStates.ContainsKey($definition.JobName) -or
         $SyncHash.ScheduledUi[0].ToggleButton.Content -ne 'start' -or
-        $SyncHash.ScheduledUi[0].ToggleButton.Tag -ne 'Stopped') {
+        $SyncHash.ScheduledUi[0].ToggleButton.Tag -ne 'Stopped' -or
+        $outputTab.Content.Resources['ScriptRunner.Output.ActionEntries'][0].Button.Content -ne 'start') {
         throw 'Rebuilt toggle button did not stop the job and return to the start state'
     }
-    'PASS: UI extension discovery, custom control reload, native button template, state backgrounds, hover/pressed colors, active job and output, rollback, recovery'
+
+    $scheduledQuickAction = $outputTab.Content.Resources['ScriptRunner.Output.ActionEntries'][0].Button
+    $scheduledQuickAction.RaiseEvent(
+        [System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)
+    )
+    Wait-TestCondition { $SyncHash.JobStates.ContainsKey($definition.JobName) } 'scheduled quick-action restart'
+    if ($scheduledQuickAction.Content -ne 'stop') {
+        throw 'Scheduled quick action did not enter the running state'
+    }
+    $scheduledQuickAction.RaiseEvent(
+        [System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)
+    )
+
+    $SyncHash.ManualUi[0].Button.RaiseEvent(
+        [System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)
+    )
+    $manualDefinition = $SyncHash.Config.oneTime[0]
+    Wait-TestCondition { $SyncHash.JobStates.ContainsKey($manualDefinition.JobName) } 'manual task start'
+    $manualJob = $SyncHash.JobStates[$manualDefinition.JobName]
+    $manualActions = @($manualJob.OutputTab.Content.Resources['ScriptRunner.Output.ActionEntries'])
+    if ($manualActions.Count -ne 2 -or
+        $manualActions[0].Button.Content -ne '停止' -or
+        -not $manualActions[0].Button.IsEnabled -or
+        $manualActions[1].Button.IsEnabled) {
+        throw 'Manual output tab did not expose the grouped quick actions and current stop action'
+    }
+    $manualActions[0].Button.RaiseEvent(
+        [System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)
+    )
+    if ($SyncHash.JobStates.ContainsKey($manualDefinition.JobName)) {
+        throw 'Manual quick action did not stop the running task'
+    }
+
+    'PASS: UI extension discovery, custom control reload, native button template, state backgrounds, hover/pressed colors, active job and output, output quick actions, rollback, recovery'
 } finally {
     if ($timer) { $timer.Stop() }
     if ($watcher) { $watcher.Dispose() }

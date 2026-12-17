@@ -117,6 +117,17 @@ function Set-OutputTabState {
 
     $Tab.Header.Children[0].Text = "$TabLabel - $Status"
     $Tab.Header.Children[1].IsEnabled = $CanClose
+    Update-OutputTabActions -Tab $Tab
+}
+
+function Get-OutputTextBox {
+    param([System.Windows.Controls.TabItem]$Tab)
+
+    if ($Tab.Content -is [System.Windows.Controls.TextBox]) {
+        return $Tab.Content
+    }
+
+    return $Tab.Content.Resources['ScriptRunner.Output.TextBox']
 }
 
 function Set-OutputTabsVisible {
@@ -146,19 +157,30 @@ function Set-OutputTabsVisible {
 function New-JobOutputTab {
     param(
         [string]$TabKey,
-        [string]$TabLabel
+        [string]$TabLabel,
+        [string]$TaskKey,
+        [ValidateSet('Scheduled', 'Manual')]
+        [string]$TaskKind
     )
 
     foreach ($existingTab in $SyncHash.OutputTabs.Items) {
         if ($existingTab.Tag -eq $TabKey) {
+            $existingActions = if ($existingTab.Content -is [System.Windows.Controls.DockPanel]) {
+                @($existingTab.Content.Resources['ScriptRunner.Output.ActionEntries'])
+            } else {
+                @()
+            }
+            if ($existingActions.Count -eq 0) {
+                Configure-OutputTabActions -Tab $existingTab -TaskKey $TaskKey -TaskKind $TaskKind -OutputTabKey $TabKey
+            }
             Set-OutputTabState -Tab $existingTab -TabLabel $TabLabel -Status '运行中' -CanClose $false
             $SyncHash.OutputTabs.SelectedItem = $existingTab
             Set-OutputTabsVisible -IsVisible $true
-            Add-OutputLine -TextBox $existingTab.Content -Line "--- 新一轮运行: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ---"
+            Add-OutputLine -TextBox (Get-OutputTextBox -Tab $existingTab) -Line "--- 新一轮运行: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ---"
 
             return [pscustomobject]@{
                 Tab     = $existingTab
-                TextBox = $existingTab.Content
+                TextBox = (Get-OutputTextBox -Tab $existingTab)
                 Created = $false
             }
         }
@@ -193,7 +215,17 @@ function New-JobOutputTab {
     $tab = [System.Windows.Controls.TabItem]::new()
     $tab.Header = $header
     $tab.Tag = $TabKey
-    $tab.Content = $textBox
+    $content = [System.Windows.Controls.DockPanel]::new()
+    $content.LastChildFill = $true
+    $content.Resources['ScriptRunner.Output.TextBox'] = $textBox
+    $actions = [System.Windows.Controls.WrapPanel]::new()
+    $actions.Margin = [System.Windows.Thickness]::new(4, 0, 4, 0)
+    [System.Windows.Controls.DockPanel]::SetDock($actions, [System.Windows.Controls.Dock]::Top)
+    [void]$content.Children.Add($actions)
+    [void]$content.Children.Add($textBox)
+    $content.Resources['ScriptRunner.Output.Actions'] = $actions
+    $tab.Content = $content
+    Configure-OutputTabActions -Tab $tab -TaskKey $TaskKey -TaskKind $TaskKind -OutputTabKey $TabKey
 
     $closeHandler = {
         foreach ($jobState in $SyncHash.JobStates.Values) {
@@ -217,6 +249,189 @@ function New-JobOutputTab {
         Tab     = $tab
         TextBox = $textBox
         Created = $true
+    }
+}
+
+function Get-OutputTabTaskEntries {
+    param(
+        [string]$TaskKey,
+        [string]$TaskKind,
+        [string]$OutputTabKey
+    )
+
+    $entries = [System.Collections.ArrayList]::new()
+    if ($TaskKind -eq 'Scheduled') {
+        foreach ($definition in $SyncHash.Config.longRunning) {
+            if ($definition.TaskKey -eq $TaskKey -or $definition.JobName -eq $OutputTabKey) {
+                [void]$entries.Add([pscustomobject]@{
+                    Definition = $definition
+                    TaskKind   = 'Scheduled'
+                    TabKey     = $OutputTabKey
+                    TabLabel   = Get-DisplayDescription -Title ([string]$definition.Item.title) -DisplayName ([string]$definition.Item.displayName)
+                })
+                return ,$entries
+            }
+        }
+    } elseif ($TaskKind -eq 'Manual') {
+        foreach ($definition in $SyncHash.Config.oneTime) {
+            $tabKey = "ManualGroup:$($definition.Item.title)"
+            if ($tabKey -eq $OutputTabKey) {
+                [void]$entries.Add([pscustomobject]@{
+                    Definition = $definition
+                    TaskKind   = 'Manual'
+                    TabKey     = $OutputTabKey
+                    TabLabel   = [string]$definition.Item.title
+                })
+            }
+        }
+    }
+
+    if ($entries.Count -eq 0) {
+        foreach ($record in $SyncHash.JobRecords.Values) {
+            $recordOutputTabKey = if ($record.ContainsKey('OutputTabKey')) {
+                [string]$record.OutputTabKey
+            } elseif ($SyncHash.JobStates.ContainsKey($record.JobName)) {
+                [string]$SyncHash.JobStates[$record.JobName].OutputTabKey
+            } elseif ($record.TaskKind -eq 'Scheduled') {
+                [string]$record.JobName
+            } else {
+                ''
+            }
+            if ($record.TaskKind -ne $TaskKind -or $recordOutputTabKey -ne $OutputTabKey) {
+                continue
+            }
+            [void]$entries.Add([pscustomobject]@{
+                Definition = [pscustomobject]@{
+                    TaskKey = $record.TaskKey
+                    JobName = $record.JobName
+                    Item    = $record.Item
+                }
+                TaskKind = $record.TaskKind
+                TabKey   = $OutputTabKey
+                TabLabel = $record.Description
+            })
+        }
+    }
+
+    return ,$entries
+}
+
+function Invoke-OutputTaskAction {
+    param([psobject]$Entry)
+
+    $definition = $Entry.Definition
+    $jobName = $definition.JobName
+    if ($SyncHash.JobStates.ContainsKey($jobName)) {
+        Stop-ScriptJob -JobName $jobName | Out-Null
+        return
+    }
+
+    $hasOtherManualJob = $Entry.TaskKind -eq 'Manual' -and
+        @($SyncHash.JobStates.Values | Where-Object { $_.TaskKind -eq 'Manual' }).Count -gt 0
+    if ($hasOtherManualJob) {
+        return
+    }
+
+    $description = if ($Entry.TaskKind -eq 'Scheduled') {
+        Get-DisplayDescription -Title ([string]$definition.Item.title) -DisplayName ([string]$definition.Item.displayName)
+    } else {
+        [string]$definition.Item.displayName
+    }
+    $onStart = if ($Entry.TaskKind -eq 'Scheduled') {
+        $SyncHash.ScheduledOnStartCallback
+    } else {
+        { Set-ManualButtonsState -IsEnabled $false }
+    }
+    $onExit = if ($Entry.TaskKind -eq 'Scheduled') {
+        $SyncHash.ScheduledOnExitCallback
+    } else {
+        { Set-ManualButtonsState -IsEnabled $true }
+    }
+
+    Start-ScriptJob -JobName $jobName -ScriptPath ([string]$definition.Item.scriptPath) `
+        -JobDescription $description -Item $definition.Item -TaskKey $definition.TaskKey `
+        -TaskKind $Entry.TaskKind -OutputTabKey $Entry.TabKey -OutputTabLabel $Entry.TabLabel `
+        -OnStart $onStart -OnExit $onExit | Out-Null
+}
+
+function Configure-OutputTabActions {
+    param(
+        [System.Windows.Controls.TabItem]$Tab,
+        [string]$TaskKey,
+        [string]$TaskKind,
+        [string]$OutputTabKey
+    )
+
+    $actions = $Tab.Content.Resources['ScriptRunner.Output.Actions']
+    if (-not $actions) {
+        return
+    }
+
+    $Tab.Content.Resources['ScriptRunner.Output.TaskKey'] = $TaskKey
+    $Tab.Content.Resources['ScriptRunner.Output.TaskKind'] = $TaskKind
+    $Tab.Content.Resources['ScriptRunner.Output.OutputTabKey'] = $OutputTabKey
+    $actionEntries = [System.Collections.ArrayList]::new()
+    foreach ($entry in (Get-OutputTabTaskEntries -TaskKey $TaskKey -TaskKind $TaskKind -OutputTabKey $OutputTabKey)) {
+        $button = if ($TaskKind -eq 'Scheduled') {
+            New-ScheduledToggleButton -Content ([string]$entry.Definition.Item.displayName)
+        } else {
+            New-StandardButton -Content ([string]$entry.Definition.Item.displayName)
+        }
+        $actionEntry = [pscustomobject]@{
+            Entry  = $entry
+            Button = $button
+        }
+        [void]$actionEntries.Add($actionEntry)
+        $button.Add_Click({
+            Invoke-OutputTaskAction -Entry $entry
+        }.GetNewClosure())
+    }
+    $actions.Children.Clear()
+    foreach ($actionEntry in $actionEntries) {
+        [void]$actions.Children.Add($actionEntry.Button)
+    }
+    $Tab.Content.Resources['ScriptRunner.Output.ActionEntries'] = $actionEntries
+    Update-OutputTabActions -Tab $Tab
+}
+
+function Update-OutputTabActions {
+    param([System.Windows.Controls.TabItem]$Tab)
+
+    if (-not $Tab -or -not $Tab.Content -or $Tab.Content -isnot [System.Windows.Controls.DockPanel]) {
+        return
+    }
+    $actionEntries = $Tab.Content.Resources['ScriptRunner.Output.ActionEntries']
+    foreach ($actionEntry in @($actionEntries)) {
+        $entry = $actionEntry.Entry
+        $jobName = $entry.Definition.JobName
+        $isRunning = $SyncHash.JobStates.ContainsKey($jobName)
+        $hasOtherManualJob = $entry.TaskKind -eq 'Manual' -and -not $isRunning -and
+            @($SyncHash.JobStates.Values | Where-Object { $_.TaskKind -eq 'Manual' }).Count -gt 0
+
+        if ($entry.TaskKind -eq 'Scheduled') {
+            $actionEntry.Button.Content = if ($isRunning) {
+                [string]$entry.Definition.Item.stopDisplayName
+            } else {
+                [string]$entry.Definition.Item.displayName
+            }
+            Set-ScheduledToggleVisualState -Button $actionEntry.Button -IsRunning $isRunning
+        } else {
+            $actionEntry.Button.Content = if ($isRunning) { '停止' } else { [string]$entry.Definition.Item.displayName }
+        }
+        $actionEntry.Button.IsEnabled = -not $hasOtherManualJob
+        $actionEntry.Button.ToolTip = if ($isRunning) { '停止此任务' } else { "运行: $($entry.Definition.Item.displayName)" }
+    }
+}
+
+function Refresh-OutputTabActions {
+    foreach ($tab in @($SyncHash.OutputTabs.Items)) {
+        if ($tab.Content -isnot [System.Windows.Controls.DockPanel]) {
+            continue
+        }
+        $taskKey = $tab.Content.Resources['ScriptRunner.Output.TaskKey']
+        $taskKind = $tab.Content.Resources['ScriptRunner.Output.TaskKind']
+        $tabKey = $tab.Content.Resources['ScriptRunner.Output.OutputTabKey']
+        Configure-OutputTabActions -Tab $tab -TaskKey $taskKey -TaskKind $taskKind -OutputTabKey $tabKey
     }
 }
 
@@ -561,6 +776,9 @@ function Set-ManualButtonsState {
     foreach ($entry in $SyncHash.ManualUi) {
         $entry.Button.IsEnabled = $IsEnabled
     }
+    foreach ($tab in @($SyncHash.OutputTabs.Items)) {
+        Update-OutputTabActions -Tab $tab
+    }
 }
 
 function Set-ScheduledState {
@@ -588,6 +806,9 @@ function Set-ScheduledState {
             $entry.StopButton.IsEnabled = $IsRunning
             break
         }
+    }
+    foreach ($tab in @($SyncHash.OutputTabs.Items)) {
+        Update-OutputTabActions -Tab $tab
     }
 }
 
@@ -666,7 +887,7 @@ function Start-ScriptJob {
             $OutputTabLabel = $JobDescription
         }
 
-        $output = New-JobOutputTab -TabKey $OutputTabKey -TabLabel $OutputTabLabel
+        $output = New-JobOutputTab -TabKey $OutputTabKey -TabLabel $OutputTabLabel -TaskKey $TaskKey -TaskKind $TaskKind
         $outputTab = $output.Tab
         $outputTextBox = $output.TextBox
         $outputTabCreated = $output.Created
@@ -825,6 +1046,8 @@ function Start-ScriptJob {
         ProcessId    = $process.Id
         StartedAt    = Get-Date
         State        = '状态: 运行中'
+        OutputTabKey = $OutputTabKey
+        OutputTabLabel = $OutputTabLabel
     }
 
     if ($OnStart) {
@@ -1061,4 +1284,5 @@ function Update-OperationsUi {
     $hasRunningManualJob = @($SyncHash.JobStates.Values | Where-Object TaskKind -eq 'Manual').Count -gt 0
     Set-ManualButtonsState -IsEnabled (-not $hasRunningManualJob)
     Update-RetiredJobsUi
+    Refresh-OutputTabActions
 }
