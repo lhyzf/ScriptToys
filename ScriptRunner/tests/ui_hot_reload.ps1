@@ -209,6 +209,13 @@ try {
         )) {
         throw 'Scheduled output tab did not expose the matching quick action'
     }
+    if ($outputTab.Header.Children.Count -ne 3 -or
+        $outputTab.Header.Children[1].Text.Contains('运行中') -or
+        $outputTab.Header.ToolTip -ne '运行中' -or
+        $outputTab.Content.Resources['ScriptRunner.Output.StatusText'].Text -ne '状态: 运行中' -or
+        $outputTab.Content.Resources['ScriptRunner.Output.StatusIndicator'].Fill.ToString() -ne '#FF2F80ED') {
+        throw 'Output tab did not show the compact title, running status dot, and detailed status'
+    }
     $SyncHash.OperationsExpander.IsExpanded = $false
     if ($SyncHash.PanelSplitter.Visibility -ne [System.Windows.Visibility]::Collapsed) {
         throw 'Panel splitter should be hidden when the operations panel is collapsed'
@@ -218,13 +225,32 @@ try {
         throw 'Panel splitter was not restored when the operations panel expanded'
     }
 
+    $legacyHeaderLabel = $outputTab.Header.Children[1]
+    $legacyCloseButton = $outputTab.Header.Children[2]
+    $legacyStatusText = $outputTab.Content.Resources['ScriptRunner.Output.StatusText']
+    $legacyHeaderLabel.Text = "$($outputTab.Header.Children[1].Text) - 运行中"
+    $outputTab.Header.ToolTip = $null
+    $outputTab.Header.Children.Clear()
+    [void]$outputTab.Header.Children.Add($legacyHeaderLabel)
+    [void]$outputTab.Header.Children.Add($legacyCloseButton)
+    [void]$outputTab.Content.Resources['ScriptRunner.Output.Actions'].Children.Remove($legacyStatusText)
+    $outputTab.Content.Resources.Remove('ScriptRunner.Output.StatusIndicator')
+    $outputTab.Content.Resources.Remove('ScriptRunner.Output.StatusText')
+
     [System.IO.File]::WriteAllText($customControlPath, "function New-TestControl { 'loaded' }")
     Wait-TestCondition {
         (Get-Command New-TestControl -CommandType Function -ErrorAction SilentlyContinue) -and
-        $SyncHash.UiFunctionsLastProcessedUtcTicks -ge $watcher.LastChangeUtcTicks
+        $SyncHash.UiFunctionsLastProcessedUtcTicks -ge $watcher.LastChangeUtcTicks -and
+        $outputTab.Header.Children.Count -eq 3 -and
+        $outputTab.Header.Children[1].Text -eq 'test' -and
+        $outputTab.Header.ToolTip -eq '运行中'
     } 'automatic discovery of a new control file'
     if ((New-TestControl) -ne 'loaded' -or $job.Process.HasExited -or
-        $job.ProcessId -ne $pidBefore -or -not [object]::ReferenceEquals($job.OutputTab, $outputTab)) {
+        $job.ProcessId -ne $pidBefore -or -not [object]::ReferenceEquals($job.OutputTab, $outputTab) -or
+        -not [object]::ReferenceEquals($outputTab.Header.Children[1], $legacyHeaderLabel) -or
+        -not [object]::ReferenceEquals($outputTab.Header.Children[2], $legacyCloseButton) -or
+        $outputTab.Content.Resources['ScriptRunner.Output.StatusText'].Text -ne '状态: 运行中' -or
+        $outputTab.Content.Resources['ScriptRunner.Output.StatusIndicator'].Fill.ToString() -ne '#FF2F80ED') {
         throw 'Adding a custom control file did not hot-reload while preserving the active job'
     }
 
@@ -302,7 +328,11 @@ try {
     if ($SyncHash.JobStates.ContainsKey($definition.JobName) -or
         $SyncHash.ScheduledUi[0].ToggleButton.Content -ne 'start' -or
         $SyncHash.ScheduledUi[0].ToggleButton.Tag -ne 'Stopped' -or
-        $outputTab.Content.Resources['ScriptRunner.Output.ActionEntries'][0].Button.Content -ne 'start') {
+        $outputTab.Content.Resources['ScriptRunner.Output.ActionEntries'][0].Button.Content -ne 'start' -or
+        $outputTab.Header.Children[1].Text.Contains('已停止') -or
+        $outputTab.Header.ToolTip -ne '已停止' -or
+        $outputTab.Content.Resources['ScriptRunner.Output.StatusText'].Text -ne '状态: 已停止' -or
+        $outputTab.Content.Resources['ScriptRunner.Output.StatusIndicator'].Fill.ToString() -ne '#FF8A8F98') {
         throw 'Rebuilt toggle button did not stop the job and return to the start state'
     }
 

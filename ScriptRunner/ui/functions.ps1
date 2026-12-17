@@ -107,6 +107,137 @@ function ConvertTo-TextEncoding {
     return [System.Text.Encoding]::UTF8
 }
 
+function Get-OutputTabStatusBrush {
+    param([string]$Status)
+
+    $color = if ($Status -eq '运行中') {
+        '#2F80ED'
+    } elseif ($Status -match '^启动失败$' -or
+        ($Status -match '^已结束 \((?<ExitCode>-?\d+)\)$' -and
+            [int]$Matches.ExitCode -ne 0)) {
+        '#D64545'
+    } elseif ($Status -match '^已结束 \(0\)$') {
+        '#2E9D55'
+    } else {
+        '#8A8F98'
+    }
+
+    return [System.Windows.Media.BrushConverter]::new().ConvertFromString($color)
+}
+
+function Ensure-OutputTabStatusLayout {
+    param([System.Windows.Controls.TabItem]$Tab)
+
+    if (-not $Tab -or $Tab.Content -isnot [System.Windows.Controls.DockPanel] -or
+        $Tab.Header -isnot [System.Windows.Controls.StackPanel]) {
+        return
+    }
+
+    $content = $Tab.Content
+    $actions = $content.Resources['ScriptRunner.Output.Actions']
+    if (-not $actions) {
+        return
+    }
+
+    $statusIndicator = $content.Resources['ScriptRunner.Output.StatusIndicator']
+    $statusText = $content.Resources['ScriptRunner.Output.StatusText']
+    $headerLabel = @($Tab.Header.Children | Where-Object {
+        $_ -is [System.Windows.Controls.TextBlock]
+    })[0]
+    $closeButton = @($Tab.Header.Children | Where-Object {
+        $_ -is [System.Windows.Controls.Button]
+    })[0]
+
+    $tabLabel = if ($headerLabel) { [string]$headerLabel.Text } else { [string]$Tab.Tag }
+    $status = if ($Tab.Header.ToolTip) { [string]$Tab.Header.ToolTip } else { '' }
+    if ([string]::IsNullOrWhiteSpace($status) -and
+        $tabLabel -match '^(?<Label>.+) - (?<Status>运行中|启动失败|已结束(?: \(-?\d+\))?|已停止)$') {
+        $tabLabel = $Matches.Label
+        $status = $Matches.Status
+    }
+
+    $isRunning = $false
+    foreach ($jobState in $SyncHash.JobStates.Values) {
+        if ([object]::ReferenceEquals($jobState.OutputTab, $Tab)) {
+            $isRunning = $true
+            $tabLabel = [string]$jobState.OutputTabLabel
+            $status = '运行中'
+            break
+        }
+    }
+    if (-not $isRunning) {
+        foreach ($record in $SyncHash.JobRecords.Values) {
+            if ([string]$record.OutputTabKey -eq [string]$Tab.Tag) {
+                $tabLabel = [string]$record.OutputTabLabel
+                $status = [string]$record.State -replace '^状态:\s*', ''
+                break
+            }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($status)) {
+        $status = '已停止'
+    }
+
+    $needsHeaderMigration = -not $statusIndicator -or
+        $Tab.Header.Children.Count -ne 3 -or
+        $Tab.Header.Children[0] -isnot [System.Windows.Shapes.Ellipse] -or
+        -not $headerLabel -or -not $closeButton
+    if ($needsHeaderMigration) {
+        if (-not $headerLabel) {
+            $headerLabel = [System.Windows.Controls.TextBlock]::new()
+            $headerLabel.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+        }
+        if (-not $closeButton) {
+            $closeButton = [System.Windows.Controls.Button]::new()
+            $closeButton.Content = '×'
+            $closeButton.Width = 20
+            $closeButton.Height = 20
+            $closeButton.Margin = [System.Windows.Thickness]::new(6, 0, 0, 0)
+            $closeButton.Padding = [System.Windows.Thickness]::new(0)
+            $closeButton.ToolTip = '任务结束或停止后可关闭此标签'
+            $closeButton.Add_Click({
+                foreach ($jobState in $SyncHash.JobStates.Values) {
+                    if ([object]::ReferenceEquals($jobState.OutputTab, $Tab)) {
+                        return
+                    }
+                }
+                [void]$SyncHash.OutputTabs.Items.Remove($Tab)
+                if ($SyncHash.OutputTabs.Items.Count -eq 0) {
+                    Set-OutputTabsVisible -IsVisible $false
+                }
+            }.GetNewClosure())
+        }
+        $statusIndicator = [System.Windows.Shapes.Ellipse]::new()
+        $statusIndicator.Width = 10
+        $statusIndicator.Height = 10
+        $statusIndicator.Margin = [System.Windows.Thickness]::new(0, 0, 6, 0)
+        $statusIndicator.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+        $Tab.Header.Children.Clear()
+        [void]$Tab.Header.Children.Add($statusIndicator)
+        [void]$Tab.Header.Children.Add($headerLabel)
+        [void]$Tab.Header.Children.Add($closeButton)
+        $content.Resources['ScriptRunner.Output.StatusIndicator'] = $statusIndicator
+    }
+
+    if (-not $statusText) {
+        $statusText = [System.Windows.Controls.TextBlock]::new()
+        $statusText.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+        $statusText.Margin = [System.Windows.Thickness]::new(10, 0, 0, 0)
+        $content.Resources['ScriptRunner.Output.StatusText'] = $statusText
+    }
+    if (-not $actions.Children.Contains($statusText)) {
+        [void]$actions.Children.Add($statusText)
+    }
+
+    $headerLabel.Text = $tabLabel
+    $closeButton.IsEnabled = -not $isRunning
+    $statusIndicator.Fill = Get-OutputTabStatusBrush -Status $status
+    $statusIndicator.ToolTip = $status
+    $statusText.Text = "状态: $status"
+    $statusText.ToolTip = $status
+    $Tab.Header.ToolTip = $status
+}
+
 function Set-OutputTabState {
     param(
         [System.Windows.Controls.TabItem]$Tab,
@@ -115,8 +246,16 @@ function Set-OutputTabState {
         [bool]$CanClose
     )
 
-    $Tab.Header.Children[0].Text = "$TabLabel - $Status"
-    $Tab.Header.Children[1].IsEnabled = $CanClose
+    Ensure-OutputTabStatusLayout -Tab $Tab
+    $statusIndicator = $Tab.Content.Resources['ScriptRunner.Output.StatusIndicator']
+    $statusText = $Tab.Content.Resources['ScriptRunner.Output.StatusText']
+    $Tab.Header.Children[1].Text = $TabLabel
+    $Tab.Header.Children[2].IsEnabled = $CanClose
+    $Tab.Header.ToolTip = $Status
+    $statusIndicator.Fill = Get-OutputTabStatusBrush -Status $Status
+    $statusIndicator.ToolTip = $Status
+    $statusText.Text = "状态: $Status"
+    $statusText.ToolTip = $Status
     Update-OutputTabActions -Tab $Tab
 }
 
@@ -165,6 +304,7 @@ function New-JobOutputTab {
 
     foreach ($existingTab in $SyncHash.OutputTabs.Items) {
         if ($existingTab.Tag -eq $TabKey) {
+            Ensure-OutputTabStatusLayout -Tab $existingTab
             $existingActions = if ($existingTab.Content -is [System.Windows.Controls.DockPanel]) {
                 @($existingTab.Content.Resources['ScriptRunner.Output.ActionEntries'])
             } else {
@@ -198,8 +338,15 @@ function New-JobOutputTab {
 
     $header = [System.Windows.Controls.StackPanel]::new()
     $header.Orientation = [System.Windows.Controls.Orientation]::Horizontal
+    $statusIndicator = [System.Windows.Shapes.Ellipse]::new()
+    $statusIndicator.Width = 10
+    $statusIndicator.Height = 10
+    $statusIndicator.Margin = [System.Windows.Thickness]::new(0, 0, 6, 0)
+    $statusIndicator.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    $statusIndicator.Fill = Get-OutputTabStatusBrush -Status '运行中'
+    $statusIndicator.ToolTip = '运行中'
     $headerLabel = [System.Windows.Controls.TextBlock]::new()
-    $headerLabel.Text = "$TabLabel - 运行中"
+    $headerLabel.Text = $TabLabel
     $headerLabel.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
     $closeButton = [System.Windows.Controls.Button]::new()
     $closeButton.Content = '×'
@@ -209,6 +356,8 @@ function New-JobOutputTab {
     $closeButton.Padding = [System.Windows.Thickness]::new(0)
     $closeButton.IsEnabled = $false
     $closeButton.ToolTip = '任务结束或停止后可关闭此标签'
+    $header.ToolTip = '运行中'
+    [void]$header.Children.Add($statusIndicator)
     [void]$header.Children.Add($headerLabel)
     [void]$header.Children.Add($closeButton)
 
@@ -221,9 +370,16 @@ function New-JobOutputTab {
     $actions = [System.Windows.Controls.WrapPanel]::new()
     $actions.Margin = [System.Windows.Thickness]::new(4, 0, 4, 0)
     [System.Windows.Controls.DockPanel]::SetDock($actions, [System.Windows.Controls.Dock]::Top)
+    $statusText = [System.Windows.Controls.TextBlock]::new()
+    $statusText.Text = '状态: 运行中'
+    $statusText.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    $statusText.Margin = [System.Windows.Thickness]::new(10, 0, 0, 0)
+    $statusText.ToolTip = '运行中'
     [void]$content.Children.Add($actions)
     [void]$content.Children.Add($textBox)
     $content.Resources['ScriptRunner.Output.Actions'] = $actions
+    $content.Resources['ScriptRunner.Output.StatusIndicator'] = $statusIndicator
+    $content.Resources['ScriptRunner.Output.StatusText'] = $statusText
     $tab.Content = $content
     Configure-OutputTabActions -Tab $tab -TaskKey $TaskKey -TaskKind $TaskKind -OutputTabKey $TabKey
 
@@ -390,6 +546,10 @@ function Configure-OutputTabActions {
     foreach ($actionEntry in $actionEntries) {
         [void]$actions.Children.Add($actionEntry.Button)
     }
+    $statusText = $Tab.Content.Resources['ScriptRunner.Output.StatusText']
+    if ($statusText) {
+        [void]$actions.Children.Add($statusText)
+    }
     $Tab.Content.Resources['ScriptRunner.Output.ActionEntries'] = $actionEntries
     Update-OutputTabActions -Tab $Tab
 }
@@ -428,6 +588,7 @@ function Refresh-OutputTabActions {
         if ($tab.Content -isnot [System.Windows.Controls.DockPanel]) {
             continue
         }
+        Ensure-OutputTabStatusLayout -Tab $tab
         $taskKey = $tab.Content.Resources['ScriptRunner.Output.TaskKey']
         $taskKind = $tab.Content.Resources['ScriptRunner.Output.TaskKind']
         $tabKey = $tab.Content.Resources['ScriptRunner.Output.OutputTabKey']
