@@ -191,6 +191,12 @@ try {
     $pidBefore = $job.ProcessId
     $outputTab = $job.OutputTab
     Wait-TestCondition { $job.OutputTextBox.Text.Contains('tick') } 'initial job output'
+    for ($lineNumber = 0; $lineNumber -lt 100; $lineNumber++) {
+        Add-OutputLine -TextBox $job.OutputTextBox -Line "scroll test $lineNumber"
+    }
+    Wait-TestCondition {
+        $job.OutputTextBox.GetLastVisibleLineIndex() -ge ($job.OutputTextBox.LineCount - 1)
+    } 'selected output tab scrolling to the newest line'
     if ($SyncHash.PanelSplitter.Visibility -ne [System.Windows.Visibility]::Visible) {
         throw 'Panel splitter was not shown with the output panel'
     }

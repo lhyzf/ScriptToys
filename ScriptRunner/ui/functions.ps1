@@ -468,8 +468,9 @@ function Add-OutputLine {
     }
     $TextBox.Tag = $lineCount
 
-    if ($SyncHash.OutputTabs.SelectedItem -and
-        [object]::ReferenceEquals($SyncHash.OutputTabs.SelectedItem.Content, $TextBox)) {
+    $selectedTab = $SyncHash.OutputTabs.SelectedItem
+    if ($selectedTab -and
+        [object]::ReferenceEquals((Get-OutputTextBox -Tab $selectedTab), $TextBox)) {
         $TextBox.ScrollToEnd()
     }
 }
